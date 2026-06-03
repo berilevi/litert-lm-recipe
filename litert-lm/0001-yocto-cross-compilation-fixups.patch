@@ -1,5 +1,5 @@
 From b41cb271287590db3f1b1ddd477b767190be465c Mon Sep 17 00:00:00 2001
-From: Sky OSS Reference <oss@sky.uk>
+From: Beri Levi <beri.levi@sky.uk>
 Date: Thu, 28 May 2026 00:00:00 +0000
 Subject: [PATCH] Yocto cross-compilation fixups for aarch64 target
 

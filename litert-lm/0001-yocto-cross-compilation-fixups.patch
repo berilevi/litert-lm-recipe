@@ -1,0 +1,944 @@
+From b41cb271287590db3f1b1ddd477b767190be465c Mon Sep 17 00:00:00 2001
+From: Sky OSS Reference <oss@sky.uk>
+Date: Thu, 28 May 2026 00:00:00 +0000
+Subject: [PATCH] Yocto cross-compilation fixups for aarch64 target
+
+Add CMake cache variables, lower the minimum supported CMake version for
+Kirkstone, use pregenerated ANTLR sources, and fix cross-compilation
+integration for protobuf, sentencepiece, TFLite, LiteRT, flatbuffers, and RE2.
+---
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 63ff28e8..1385e5eb 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -14,7 +14,7 @@
+ 
+ 
+ # CMakeLists.txt for LiteRT-LM-Orchestrator.
+-cmake_minimum_required(VERSION 3.25 FATAL_ERROR)
++cmake_minimum_required(VERSION 3.22 FATAL_ERROR)
+ project(LiteRT-LM-Orchestrator LANGUAGES NONE)
+ 
+ if(NOT DEFINED LITERTLM_HOST_PROTOC)
+@@ -31,10 +31,13 @@ include(ExternalProject)
+ 
+ set(LITERTLM_PROJECT_ROOT "${CMAKE_CURRENT_SOURCE_DIR}" CACHE PATH "LiteRT-LM: Absolute path to the repository root")
+ set(LITERTLM_TOOLCHAIN_ARGS "" CACHE STRING "String used to define parameterized CMAKE_ARGS")
++set(LITERTLM_RUST_CARGO "" CACHE FILEPATH "Path to cargo executable for cross-compilation")
++set(LITERTLM_RUST_TARGET "" CACHE STRING "Rust target triple for cross-compilation (e.g. aarch64-unknown-linux-gnu)")
++set(LITERTLM_SKIP_PREBUILD OFF CACHE BOOL "Skip the host prebuild phase when pre-generated tools are provided")
+ 
+ set(_PREBUILD_DEPENDENCY "")
+ 
+-if(LITERTLM_TOOLCHAIN_ARGS)
++if(LITERTLM_TOOLCHAIN_ARGS AND NOT LITERTLM_SKIP_PREBUILD)
+     message(STATUS "[LiteRTLM] Toolchain args detected. Generating Host Prebuild phase...")
+     ExternalProject_Add(
+         litert_lm_prebuild
+@@ -50,12 +53,19 @@ if(LITERTLM_TOOLCHAIN_ARGS)
+ 
+         CMAKE_ARGS
+             "-DLITERTLM_PROJECT_ROOT=${LITERTLM_PROJECT_ROOT}"
++            "-DCMAKE_C_COMPILER=gcc"
++            "-DCMAKE_CXX_COMPILER=g++"
++            "-DCMAKE_AR=ar"
++            "-DLITERTLM_HOST_FLATC=${LITERTLM_HOST_FLATC}"
++            "-DLITERTLM_HOST_FLATC_BIN_DIR=${LITERTLM_HOST_FLATC_BIN_DIR}"
++            "-DLITERTLM_HOST_PROTOC=${LITERTLM_HOST_PROTOC}"
++            "-DLITERTLM_HOST_PROTOC_BIN_DIR=${LITERTLM_HOST_PROTOC_BIN_DIR}"
+ 
+         INSTALL_COMMAND ""
+     )
+     set(_PREBUILD_DEPENDENCY "litert_lm_prebuild")
+ else()
+-    message(STATUS "[LiteRTLM] Native build detected. Skipping Host Prebuild phase.")
++    message(STATUS "[LiteRTLM] Native build or prebuild skipped. Skipping Host Prebuild phase.")
+ endif()
+ 
+ if(DEFINED CMAKE_TOOLCHAIN_FILE)
+@@ -93,6 +103,9 @@ ExternalProject_Add(
+         "-DLITERTLM_HOST_PROTOC_BIN_DIR=${LITERTLM_HOST_PROTOC_BIN_DIR}"
+         "-DLITERTLM_HOST_FLATC=${LITERTLM_HOST_FLATC}"
+         "-DLITERTLM_HOST_FLATC_BIN_DIR=${LITERTLM_HOST_FLATC_BIN_DIR}"
++        "-DRust_CARGO=${LITERTLM_RUST_CARGO}"
++        "-DRust_CARGO_TARGET=${LITERTLM_RUST_TARGET}"
++        "-DLITERTLM_RUST_TARGET=${LITERTLM_RUST_TARGET}"
+ 
+     INSTALL_COMMAND ""
+     BUILD_ALWAYS TRUE
+diff --git a/cmake/modules/fetch_content.cmake b/cmake/modules/fetch_content.cmake
+index a3f24e8c..33ba6ac8 100644
+--- a/cmake/modules/fetch_content.cmake
++++ b/cmake/modules/fetch_content.cmake
+@@ -25,12 +25,13 @@ FetchContent_Declare(
+   SOURCE_SUBDIR runtime/Cpp
+   PATCH_COMMAND ${CMAKE_COMMAND} -DTARGET_FILE=${ANTLR_SRC_DIR}/../../CMakeLists.txt -P${LITERTLM_PATCHES_DIR}/antlr_patch.cmake
+ )
+-block()
++function(litertlm_fetch_antlr)
+   set(CMAKE_POLICY_VERSION_MINIMUM "3.5")
+   set(ANTLR_BUILD_STATIC ON)
+   set(ANTLR_BUILD_CPP_TESTS OFF CACHE BOOL "" FORCE)
+   FetchContent_MakeAvailable(antlr_lib)
+-endblock()
++endfunction()
++litertlm_fetch_antlr()
+ if(TARGET antlr4_static)
+   add_library(antlr_lib ALIAS antlr4_static)
+ endif()
+@@ -87,7 +88,7 @@ FetchContent_Declare(
+   GIT_SHALLOW true
+   SOURCE_DIR ${LIBPNG_SRC_DIR}
+ )
+-block()
++function(litertlm_fetch_libpng)
+   set(PNG_SHARED OFF)
+   set(PNG_TESTS OFF)
+   set(PNG_EXECUTABLES OFF)
+@@ -103,7 +104,8 @@ block()
+   endif()
+ 
+   FetchContent_MakeAvailable(libpng_lib)
+-endblock()
++endfunction()
++litertlm_fetch_libpng()
+ if(TARGET png_static)
+   add_library(libpng_lib ALIAS png_static)
+ endif()
+@@ -117,12 +119,13 @@ FetchContent_Declare(
+   GIT_SHALLOW true
+   SOURCE_DIR ${KISSFFT_SRC_DIR}
+ )
+-block()
++function(litertlm_fetch_kissfft)
+   cmake_policy(SET CMP0077 OLD)
+   set(KISSFFT_TEST OFF CACHE BOOL "" FORCE)
+   set(KISSFFT_TOOLS OFF CACHE BOOL "" FORCE)
+   FetchContent_MakeAvailable(kissfft_lib)
+-endblock()
++endfunction()
++litertlm_fetch_kissfft()
+ if(TARGET kissfft)
+   add_library(kissfft_lib ALIAS kissfft)
+ endif()
+@@ -150,9 +153,7 @@ FetchContent_Declare(
+   GIT_SHALLOW true
+   SOURCE_DIR ${MINIZIP_SRC_DIR}
+ )
+-block()
+-  FetchContent_MakeAvailable(minizip_lib)
+-endblock()
++FetchContent_MakeAvailable(minizip_lib)
+ 
+ if(TARGET minizip)
+   add_library(minizip_lib ALIAS minizip)
+@@ -170,7 +171,7 @@ FetchContent_Declare(
+ )
+   # Turn off tests and examples
+ set(MINJA_TEST_ENABLED OFF CACHE BOOL "")
+-set(MINJA_EXAMPLE_ENABLE OFF CACHE BOOL "")
++set(MINJA_EXAMPLE_ENABLED OFF CACHE BOOL "")
+ set(MINJA_FUZZTEST_ENABLED OFF CACHE BOOL "")
+ set(MINJA_FUZZTEST_FUZZING_MODE OFF CACHE BOOL "")
+ 
+@@ -228,10 +229,11 @@ FetchContent_Declare(
+   GIT_SHALLOW true
+   SOURCE_DIR ${ZLIB_SRC_DIR}
+ )
+-block()
++function(litertlm_fetch_zlib)
+   set(BUILD_SHARED_LIBS OFF)
+   FetchContent_MakeAvailable(zlib_lib)
+-endblock()
++endfunction()
++litertlm_fetch_zlib()
+ if(TARGET zlibstatic)
+   add_library(zlib_lib ALIAS zlibstatic)
+ elseif(TARGET zlib)
+diff --git a/cmake/modules/generators/generate_cxxbridge.cmake b/cmake/modules/generators/generate_cxxbridge.cmake
+index 6011707a..a629f5ee 100644
+--- a/cmake/modules/generators/generate_cxxbridge.cmake
++++ b/cmake/modules/generators/generate_cxxbridge.cmake
+@@ -79,9 +79,8 @@ add_custom_command(
+ )
+ 
+ set(_cxxbridge_paths
+-    "${CMAKE_BINARY_DIR}/liblitertlm_cxx_bridge.a"
+-    "${CMAKE_BINARY_DIR}/liblitert_lm_deps.a"
+-    "${CMAKE_BINARY_DIR}/libcxxbridge1.a"
++    litertlm_cxx_bridge
++    litert_lm_deps
+ )
+ 
+ if(NOT TARGET LiteRTLM::CxxBridge::Aggregate)
+@@ -90,9 +89,7 @@ if(NOT TARGET LiteRTLM::CxxBridge::Aggregate)
+     add_library(LiteRTLM::CxxBridge::Aggregate INTERFACE IMPORTED GLOBAL)
+     set_target_properties(LiteRTLM::CxxBridge::Aggregate PROPERTIES
+         INTERFACE_LINK_LIBRARIES
+-            "${CMAKE_BINARY_DIR}/liblitertlm_cxx_bridge.a"
+-            "${CMAKE_BINARY_DIR}/liblitert_lm_deps.a"
+-            "${CMAKE_BINARY_DIR}/libcxxbridge1.a"
++            "litertlm_cxx_bridge;litert_lm_deps"
+         INTERFACE_INCLUDE_DIRECTORIES
+             "${ABSL_INCLUDE_DIR}"
+     )
+diff --git a/cmake/modules/generators/generate_protobuf.cmake b/cmake/modules/generators/generate_protobuf.cmake
+index 03b65695..ada3ac92 100644
+--- a/cmake/modules/generators/generate_protobuf.cmake
++++ b/cmake/modules/generators/generate_protobuf.cmake
+@@ -38,11 +38,11 @@ function(generate_protobuf TARGET_NAME _root_path)
+ 
+         add_custom_command(
+             OUTPUT "${SRC_FILE}" "${HDR_FILE}"
+-            COMMAND $<TARGET_FILE:protobuf::protoc>
++            COMMAND ${PROTO_PROTOC_EXECUTABLE}
+             ARGS --cpp_out "${CMAKE_CURRENT_BINARY_DIR}"
+                  -I "${_root_path}"
+                  "${PROTO_FILE}"
+-            DEPENDS "${PROTO_FILE}" protobuf::protoc
++            DEPENDS "${PROTO_FILE}"
+             COMMENT "Generating C++ from ${REL_PROTO_PATH}"
+             VERBATIM
+         )
+diff --git a/cmake/packages/absl/absl.cmake b/cmake/packages/absl/absl.cmake
+index 3addafd6..6c745591 100644
+--- a/cmake/packages/absl/absl.cmake
++++ b/cmake/packages/absl/absl.cmake
+@@ -27,8 +27,20 @@ setup_external_install_structure("${ABSL_INSTALL_PREFIX}")
+ 
+ if(NOT EXISTS "${ABSL_CONFIG_CMAKE_FILE}")
+   message(STATUS "Abseil not found. Configuring external build...")
++  include("${LITERTLM_MODULES_DIR}/utils.cmake")
++  include("${ABSL_PACKAGE_DIR}/absl_target_map.cmake")
++  set(_absl_lib_names "")
++  set(_absl_lib_paths "")
++  kvp_parse_map("${ABSL_TARGET_MAP}" _absl_lib_names _absl_lib_paths)
++  string(REPLACE " " ";" _absl_lib_paths_list "${_absl_lib_paths}")
++  list(REMOVE_DUPLICATES _absl_lib_paths_list)
++
+   ExternalProject_Add(
+     absl_external
++
++    BUILD_BYPRODUCTS
++      ${_absl_lib_paths_list}
++
+     GIT_REPOSITORY
+       https://github.com/abseil/abseil-cpp
+     GIT_TAG
+diff --git a/cmake/packages/flatbuffers/flatbuffers.cmake b/cmake/packages/flatbuffers/flatbuffers.cmake
+index f217b3f3..eddf7feb 100644
+--- a/cmake/packages/flatbuffers/flatbuffers.cmake
++++ b/cmake/packages/flatbuffers/flatbuffers.cmake
+@@ -28,7 +28,8 @@ set(FLATC_EXECUTABLE "${FLATBUFFERS_BIN_DIR}/flatc" CACHE INTERNAL "")
+
+ if(DEFINED LITERTLM_HOST_FLATC)
+     message(STATUS "[LiteRTLM] FlatBuffers: Using host flatc at ${LITERTLM_HOST_FLATC_BIN_DIR}")
+-    set(FLATBUFFERS_BIN_DIR "${LITERTLM_HOST_BIN_DIR}" CACHE INTERNAL "Host Flatbuffers binary path")
++    set(FLATBUFFERS_INSTALL_PREFIX "${EXTERNAL_PROJECT_BINARY_DIR}/host_flatbuffers/install" CACHE INTERNAL "Host Flatbuffers install prefix")
++    set(FLATBUFFERS_BIN_DIR "${LITERTLM_HOST_FLATC_BIN_DIR}" CACHE INTERNAL "Host Flatbuffers binary path")
+     set(FLATBUFFERS_FLATC_EXECUTABLE "${LITERTLM_HOST_FLATC}" CACHE INTERNAL "Host flatc")
+     set(FLATC_EXECUTABLE "${LITERTLM_HOST_FLATC}" CACHE INTERNAL "Host flatc")
+
+@@ -39,11 +40,23 @@ setup_external_install_structure("${FLATBUFFERS_INSTALL_PREFIX}")
+ if(NOT EXISTS "${FLATBUFFERS_CMAKE_CONFIG_FILE}")
+   message(STATUS "Flatbuffers not found. Configuring external build...")
+
++  include("${LITERTLM_MODULES_DIR}/utils.cmake")
++  include("${FLATBUFFERS_PACKAGE_DIR}/flatbuffers_target_map.cmake")
++  set(_flatbuffers_lib_names "")
++  set(_flatbuffers_lib_paths "")
++  kvp_parse_map("${FLATBUFFERS_TARGET_MAP}" _flatbuffers_lib_names _flatbuffers_lib_paths)
++  string(REPLACE " " ";" _flatbuffers_lib_paths_list "${_flatbuffers_lib_paths}")
++  list(REMOVE_DUPLICATES _flatbuffers_lib_paths_list)
++
+   ExternalProject_Add(
+     flatbuffers_external
+     DEPENDS
+       absl_external
+       gtest_external
++
++    BUILD_BYPRODUCTS
++      ${_flatbuffers_lib_paths_list}
++
+     GIT_REPOSITORY
+       https://github.com/google/flatbuffers.git
+     GIT_TAG
+diff --git a/cmake/packages/litert/litert.cmake b/cmake/packages/litert/litert.cmake
+index f314c929..648856c9 100644
+--- a/cmake/packages/litert/litert.cmake
++++ b/cmake/packages/litert/litert.cmake
+@@ -34,6 +34,14 @@ if(OPENCL_INCLUDE_DIR)
+   string(APPEND LITERT_CXX_FLAGS_Construct " -isystem ${OPENCL_INCLUDE_DIR}")
+ endif()
+ 
++include("${LITERTLM_MODULES_DIR}/utils.cmake")
++include("${LITERT_PACKAGE_DIR}/litert_target_map.cmake")
++set(_litert_lib_names "")
++set(_litert_lib_paths "")
++kvp_parse_map("${LITERT_TARGET_MAP}" _litert_lib_names _litert_lib_paths)
++string(REPLACE " " ";" _litert_lib_paths_list "${_litert_lib_paths}")
++list(REMOVE_DUPLICATES _litert_lib_paths_list)
++
+ ExternalProject_Add(
+   litert_external
+   DEPENDS
+@@ -43,6 +51,9 @@ ExternalProject_Add(
+     flatbuffers_external
+     tflite_external
+ 
++  BUILD_BYPRODUCTS
++    ${_litert_lib_paths_list}
++
+   GIT_REPOSITORY
+     https://github.com/google-ai-edge/LiteRT.git
+   GIT_TAG
+@@ -60,6 +71,7 @@ ExternalProject_Add(
+     -DCMAKE_INSTALL_LIBDIR=lib
+     -DFLATC_EXECUTABLE=${FLATC_EXECUTABLE}
+     -DFLATBUFFERS_LIB_DIR=${FLATBUFFERS_LIB_DIR}
++    -DFLATBUFFERS_BIN_DIR=${FLATBUFFERS_BIN_DIR}
+     -DTFLITE_SRC_DIR=${TFLITE_SRC_DIR}
+     -DTFLITE_BUILD_DIR=${TFLITE_BUILD_DIR}
+     -DTFLITE_LIB_DIR=${TFLITE_LIB_DIR}
+@@ -90,7 +102,9 @@ ExternalProject_Add(
+     -DCMAKE_CXX_STANDARD_REQUIRED=ON
+     -DCMAKE_CXX_EXTENSIONS=OFF
+     -DCMAKE_POSITION_INDEPENDENT_CODE=ON
+-    "-DCMAKE_PREFIX_PATH=${ABSL_INSTALL_PREFIX};${TFLITE_INSTALL_PREFIX};${PROTOBUF_INSTALL_PREFIX};${FLATBUFFERS_INSTALL_PREFIX}"
++    -Dabsl_DIR=${ABSL_LIB_DIR}/cmake/absl
++    -Dtensorflow-lite_DIR=${TFLITE_INSTALL_PREFIX}/lib
++    -Dflatbuffers_DIR=${FLATBUFFERS_INSTALL_PREFIX}/lib/cmake/flatbuffers
+     "-DCMAKE_CXX_FLAGS:STRING=${LITERT_CXX_FLAGS_Construct} -isystem ${TFLITE_INSTALL_PREFIX}/include -isystem ${ABSL_INSTALL_PREFIX}/include -isystem ${PROTOBUF_INSTALL_PREFIX}/include -w"
+     "-DCMAKE_C_FLAGS:STRING=${CMAKE_C_FLAGS} -isystem ${TFLITE_INSTALL_PREFIX}/include"
+ 
+@@ -110,10 +124,11 @@ ExternalProject_Add(
+     -DFLATBUFFERS_BUILD_FLATC=OFF
+     -DFLATBUFFERS_INSTALL=OFF
+     -DFLATBUFFERS_PROJECT_DIR=${FLATBUFFERS_SRC_DIR}/flatbuffers_external
+-    -DFlatBuffers_BINARY_DIR=${FLATBUFFERS_BIN_DIR}
++    -DFlatBuffers_BINARY_DIR=${FLATC_EXECUTABLE_DIR}
+     -DFlatBuffers_SOURCE_DIR=${FLATBUFFERS_SRC_DIR}/flatbuffers_external
+     -D_flatbuffers_LICENSE_FILE:FILEPATH=${FLATBUFFERS_SRC_DIR}/flatbuffers_external/LICENSE
+-    -DFLATC_PATHS=${FLATBUFFERS_BIN_DIR}
++    -DFLATC_PATHS=${FLATC_EXECUTABLE_DIR}
++    -DFLATBUFFERS_BIN_DIR=${FLATC_EXECUTABLE_DIR}
+     -DFLATBUFFERS_FLATC_EXECUTABLE=${FLATC_EXECUTABLE}
+     -DFLATC_EXECUTABLE=${FLATC_EXECUTABLE}
+     -Dflatbuffers_DIR=${FLATBUFFERS_INSTALL_PREFIX}/lib/cmake/flatbuffers
+@@ -138,6 +153,7 @@ ExternalProject_Add(
+     -DLITERT_ENABLE_GPU=OFF
+     -DLITERT_ENABLE_NPU=ON
+     -DLITERT_ENABLE_QUALCOMM=ON
++    -DQAIRT_HEADERS_DIR=${LITERT_BUILD_DIR}/_deps/qnn_headers/qairt/2.42.0.251225/include/QNN
+     -DLITERT_DISABLE_KLEIDIAI=ON
+     -DLITERT_BUILD_C_API=ON
+     -DLITERT_BUILD_TOOLS=OFF
+diff --git a/cmake/packages/litert/litert_aggregate.cmake b/cmake/packages/litert/litert_aggregate.cmake
+index 5827947b..d8139cca 100644
+--- a/cmake/packages/litert/litert_aggregate.cmake
++++ b/cmake/packages/litert/litert_aggregate.cmake
+@@ -39,6 +39,7 @@ macro(generate_litert_aggregate)
+             INTERFACE_INCLUDE_DIRECTORIES
+                 "${LITERT_INCLUDE_DIR}"
+         )
++        add_dependencies(LiteRTLM::litert::litert litert_external)
+ 
+         add_library(LiteRTLM::litert::shim INTERFACE IMPORTED GLOBAL)
+         set_target_properties(LiteRTLM::litert::shim PROPERTIES
+diff --git a/cmake/packages/litert/litert_patcher.cmake b/cmake/packages/litert/litert_patcher.cmake
+index e28b3d75..7a5dbf2f 100644
+--- a/cmake/packages/litert/litert_patcher.cmake
++++ b/cmake/packages/litert/litert_patcher.cmake
+@@ -27,6 +27,12 @@ patch_file_content("${ROOT_LIST}"
+ patch_file_content("${ROOT_LIST}" "# Add TFLite as a subdirectory" "# Add TFLite as a subdirectory\nif(FALSE)" FALSE)
+ 
+ patch_file_content("${ROOT_LIST}" "find_package(absl REQUIRED)" "find_package(absl REQUIRED)\nendif()" FALSE)
++patch_file_content("${ROOT_LIST}" "if(CMAKE_CROSSCOMPILING)" "if(CMAKE_CROSSCOMPILING)\n  set(TFLITE_HOST_TOOLS_DIR \"${FLATBUFFERS_BIN_DIR}\" CACHE PATH \"Host tools directory\" FORCE)" FALSE)
++patch_file_content("${ROOT_LIST}" "  if(NOT TFLITE_HOST_TOOLS_DIR)" "  if(FALSE)" FALSE)
++patch_file_content("${ROOT_LIST}" "set(_root_host_flatc_dir \"${CMAKE_CURRENT_SOURCE_DIR}/../host_flatc_build\")" "set(_root_host_flatc_dir \"${FLATBUFFERS_BIN_DIR}\")" FALSE)
++patch_file_content("${ROOT_LIST}" "if(EXISTS \"${_root_host_flatc_dir}/_deps/flatbuffers-build/flatc\")" "if(FALSE)" FALSE)
++patch_file_content("${ROOT_LIST}" "      set(TFLITE_HOST_TOOLS_DIR \"${_root_host_flatc_dir}/_deps/flatbuffers-build\")" "      set(TFLITE_HOST_TOOLS_DIR \"${FLATBUFFERS_BIN_DIR}\" CACHE PATH \"Host tools directory\" FORCE)" FALSE)
++patch_file_content("${ROOT_LIST}" "      set(TFLITE_HOST_TOOLS_DIR \"${_root_host_flatc_dir}/_deps/flatbuffers-build\" CACHE PATH \"Host tools directory\")" "      set(TFLITE_HOST_TOOLS_DIR \"${FLATBUFFERS_BIN_DIR}\" CACHE PATH \"Host tools directory\" FORCE)" FALSE)
+ 
+ patch_file_content("${ROOT_LIST}" "add_subdirectory(compiler_plugin)" "add_subdirectory(compiler)" FALSE)
+ 
+@@ -114,9 +118,14 @@ patch_file_content("${LITERT_SRC_DIR}/cc/internal/litert_runtime_builtin.cc"
+ )
+ 
+ file(READ "${LITERT_PACKAGE_DIR}/shims/litert_cc_options_shim.cmake" litert_cc_options_shim_CONTENT)
+-patch_file_content("${LITERT_SRC_DIR}/cc/options/CMakeLists.txt"
+-    "cmake_minimum_required\\(VERSION 3.20\\).*"
+-    ${litert_cc_options_shim_CONTENT}
++# Overwrite entirely: upstream uses INTERFACE (no .a), shim replaces with STATIC.
++file(WRITE "${LITERT_SRC_DIR}/cc/options/CMakeLists.txt" "${litert_cc_options_shim_CONTENT}")
++
++# Ensure cc/ is processed before c/ so litert_cc_options target is defined
++# before c/CMakeLists.txt references it (forward-reference issue).
++patch_file_content("${LITERT_SRC_DIR}/CMakeLists.txt"
++    "add_subdirectory\\(c\\)\nadd_subdirectory\\(cc\\)"
++    "add_subdirectory(cc)\nadd_subdirectory(c)"
+     TRUE
+ )
+ 
+@@ -147,6 +156,12 @@ patch_file_content("${LITERT_SRC_DIR}/c/CMakeLists.txt"
+     FALSE
+ )
+ 
++patch_file_content("${LITERT_SRC_DIR}/vendors/CMakeLists.txt"
++    "  if(QAIRT_HEADERS_URL)\n    set(_qnn_archive \"${CMAKE_BINARY_DIR}/_deps/qnn_headers.zip\")\n    file(DOWNLOAD \"${QAIRT_HEADERS_URL}\" \"${_qnn_archive}\" SHOW_PROGRESS)\n    set(_qnn_extract_dir \"${CMAKE_BINARY_DIR}/_deps/qnn_headers\")\n    file(MAKE_DIRECTORY \"${_qnn_extract_dir}\")\n    file(ARCHIVE_EXTRACT INPUT \"${_qnn_archive}\" DESTINATION \"${_qnn_extract_dir}\")\n    set(QAIRT_HEADERS_DIR \"${_qnn_extract_dir}\")"
++    "  if(QAIRT_HEADERS_URL)\n    # [LiteRTLM] Suppressed: QAIRT archive download disabled; QAIRT_HEADERS_DIR must be pre-set"
++    FALSE
++)
++
+ # --- Decouple Vendor Dependencies
+ set(V_LIST "${LITERT_SRC_DIR}/vendors/CMakeLists.txt")
+ if(EXISTS "${V_LIST}")
+diff --git a/cmake/packages/litert_lm/CMakeLists.txt b/cmake/packages/litert_lm/CMakeLists.txt
+index 3b6530f3..c92411d5 100644
+--- a/cmake/packages/litert_lm/CMakeLists.txt
++++ b/cmake/packages/litert_lm/CMakeLists.txt
+@@ -13,15 +13,7 @@
+ # limitations under the License.
+ 
+ 
+-if(CMAKE_VERSION VERSION_LESS "3.25")
+-    message(FATAL_ERROR
+-        "CMake 3.25+ is required because we use the 'block()' command for variable isolation.\n"
+-        "Your current version is: ${CMAKE_VERSION}.\n"
+-        "Please upgrade CMake to proceed."
+-    )
+-endif()
+-
+-cmake_minimum_required(VERSION 3.25 FATAL_ERROR)
++cmake_minimum_required(VERSION 3.22 FATAL_ERROR)
+ project(LiteRT-LM LANGUAGES C CXX)
+ 
+ 
+diff --git a/cmake/packages/protobuf/protobuf.cmake b/cmake/packages/protobuf/protobuf.cmake
+index 5131f2b7..5a68bfb4 100644
+--- a/cmake/packages/protobuf/protobuf.cmake
++++ b/cmake/packages/protobuf/protobuf.cmake
+@@ -38,17 +38,31 @@ setup_external_install_structure("${PROTO_INSTALL_PREFIX}")
+ 
+ if(NOT EXISTS "${PROTO_CONFIG_CMAKE_FILE}")
+   message(STATUS "Protobuf not found. Configuring external build...")
++  include("${LITERTLM_MODULES_DIR}/utils.cmake")
++  include("${PROTOBUF_PACKAGE_DIR}/protobuf_target_map.cmake")
++  set(_protobuf_lib_names "")
++  set(_protobuf_lib_paths "")
++  kvp_parse_map("${PROTOBUF_TARGET_MAP}" _protobuf_lib_names _protobuf_lib_paths)
++  string(REPLACE " " ";" _protobuf_lib_paths_list "${_protobuf_lib_paths}")
++  list(REMOVE_DUPLICATES _protobuf_lib_paths_list)
++
+   ExternalProject_Add(
+     protobuf_external
+     DEPENDS
+       absl_external
+       gtest_external
++
++    BUILD_BYPRODUCTS
++      ${_protobuf_lib_paths_list}
++
+     GIT_REPOSITORY
+       https://github.com/protocolbuffers/protobuf
+     GIT_TAG
+-      v6.31.1
++      v3.19.4
+     PREFIX
+       ${PROTO_EXT_PREFIX}
++    SOURCE_SUBDIR
++      cmake
+     PATCH_COMMAND
+         git checkout -- . && git clean -df
+       COMMAND ${CMAKE_COMMAND}
+@@ -58,7 +72,6 @@ if(NOT EXISTS "${PROTO_CONFIG_CMAKE_FILE}")
+     CMAKE_ARGS
+       ${LITERTLM_TOOLCHAIN_FILE}
+       ${LITERTLM_TOOLCHAIN_ARGS}
+-      -DCMAKE_PREFIX_PATH=${GTEST_INSTALL_PREFIX};${ABSL_INSTALL_PREFIX}
+       -DCMAKE_INSTALL_PREFIX=${PROTO_INSTALL_PREFIX}
+       -DCMAKE_INSTALL_LIBDIR=lib
+       -DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE}
+diff --git a/cmake/packages/protobuf/protobuf_aggregate.cmake b/cmake/packages/protobuf/protobuf_aggregate.cmake
+index da76522e..41727532 100644
+--- a/cmake/packages/protobuf/protobuf_aggregate.cmake
++++ b/cmake/packages/protobuf/protobuf_aggregate.cmake
+@@ -35,6 +35,7 @@ macro(generate_protobuf_aggregate)
+             INTERFACE_INCLUDE_DIRECTORIES
+                 "${PROTO_INCLUDE_DIR}"
+         )
++        add_dependencies(LiteRTLM::protobuf::libprotobuf protobuf_external)
+ 
+         add_library(LiteRTLM::protobuf::shim INTERFACE IMPORTED GLOBAL)
+         set_target_properties(LiteRTLM::protobuf::shim PROPERTIES
+diff --git a/cmake/packages/protobuf/protobuf_patcher.cmake b/cmake/packages/protobuf/protobuf_patcher.cmake
+index f2589fd8..4d9ae344 100644
+--- a/cmake/packages/protobuf/protobuf_patcher.cmake
++++ b/cmake/packages/protobuf/protobuf_patcher.cmake
+@@ -16,13 +16,16 @@
+ message(STATUS "[LiteRTLM] Injecting shim into Protobuf root...")
+ 
+ set(ROOT_LIST "${PROTO_SRC_DIR}/CMakeLists.txt")
++if(NOT EXISTS "${ROOT_LIST}")
++    set(ROOT_LIST "${PROTO_SRC_DIR}/cmake/CMakeLists.txt")
++endif()
+ 
+ if(EXISTS "${ROOT_LIST}")
+     file(READ "${ROOT_LIST}" CONTENT)
+     string(REPLACE "project(protobuf C CXX)"
+                "project(protobuf C CXX)\ninclude(${LITERTLM_PROTO_SHIM_PATH})"
+                CONTENT "${CONTENT}")
+-    file(WRITE "${ROOT_LIST}" "${INJECTION}${CONTENT}")
++    file(WRITE "${ROOT_LIST}" "${CONTENT}")
+     message(STATUS "[LiteRTLM] Injection successful.")
+ else()
+     message(FATAL_ERROR "Could not find Protobuf root CMakeLists.txt at ${ROOT_LIST}")
+@@ -46,4 +49,14 @@ foreach(_file IN LISTS _proto_cmake_files)
+             "VISIBILITY_INLINES_HIDDEN OFF" _content "${_content}")
+         file(WRITE "${_path}" "${_content}")
+     endif()
+-endforeach()
+\ No newline at end of file
++endforeach()
++
++set(_utf8_validity_cc "${PROTO_SRC_DIR}/third_party/utf8_range/utf8_validity.cc")
++if(EXISTS "${_utf8_validity_cc}")
++    file(READ "${_utf8_validity_cc}" _content)
++    if(NOT _content MATCHES "#include <cstring>")
++        string(REPLACE "#include <cstdint>"
++            "#include <cstdint>\n#include <cstring>" _content "${_content}")
++        file(WRITE "${_utf8_validity_cc}" "${_content}")
++    endif()
++endif()
+\ No newline at end of file
+diff --git a/cmake/packages/protobuf/protobuf_target_map.cmake b/cmake/packages/protobuf/protobuf_target_map.cmake
+index 3a3e6d64..dc8f2070 100644
+--- a/cmake/packages/protobuf/protobuf_target_map.cmake
++++ b/cmake/packages/protobuf/protobuf_target_map.cmake
+@@ -16,6 +16,4 @@ set(PROTOBUF_TARGET_MAP
+   "protobuf::libprotobuf-lite=${PROTO_LIB_DIR}/libprotobuf-lite.a"
+   "protobuf::libprotobuf=${PROTO_LIB_DIR}/libprotobuf.a"
+   "protobuf::libprotoc=${PROTO_LIB_DIR}/libprotoc.a"
+-  "protobuf::libupb=${PROTO_LIB_DIR}/libupb.a"
+-  "protobuf::libutf8_validity=${PROTO_LIB_DIR}/libutf8_validity.a"
+ )
+diff --git a/cmake/packages/re2/re2.cmake b/cmake/packages/re2/re2.cmake
+index b9a9f5b9..6a60dce0 100644
+--- a/cmake/packages/re2/re2.cmake
++++ b/cmake/packages/re2/re2.cmake
+@@ -44,14 +44,26 @@ setup_external_install_structure("${RE2_INSTALL_PREFIX}")
+ 
+ if(NOT EXISTS "${RE2_CONFIG_CMAKE_FILE}")
+   message(STATUS "RE2 not found. Configuring external build...")
++  include("${LITERTLM_MODULES_DIR}/utils.cmake")
++  include("${RE2_PACKAGE_DIR}/re2_target_map.cmake")
++  set(_re2_lib_names "")
++  set(_re2_lib_paths "")
++  kvp_parse_map("${RE2_TARGET_MAP}" _re2_lib_names _re2_lib_paths)
++  string(REPLACE " " ";" _re2_lib_paths_list "${_re2_lib_paths}")
++  list(REMOVE_DUPLICATES _re2_lib_paths_list)
++
+   ExternalProject_Add(
+     re2_external
+     DEPENDS
+       absl_external
++
++    BUILD_BYPRODUCTS
++      ${_re2_lib_paths_list}
++
+     GIT_REPOSITORY
+       https://github.com/google/re2/
+     GIT_TAG
+-      main
++      2024-07-02
+     PREFIX
+       ${RE2_EXT_PREFIX}
+     CMAKE_ARGS
+diff --git a/cmake/packages/sentencepiece/sentencepiece.cmake b/cmake/packages/sentencepiece/sentencepiece.cmake
+index 426fec08..2262f920 100644
+--- a/cmake/packages/sentencepiece/sentencepiece.cmake
++++ b/cmake/packages/sentencepiece/sentencepiece.cmake
+@@ -40,11 +40,23 @@ setup_external_install_structure("${SENTENCE_INSTALL_PREFIX}")
+ if(NOT EXISTS "${SENTENCE_LIBRARY_STATIC}")
+   message(STATUS "SentencePiece not found. Configuring external build...")
+ 
++  include("${LITERTLM_MODULES_DIR}/utils.cmake")
++  include("${SENTENCEPIECE_PACKAGE_DIR}/sentencepiece_target_map.cmake")
++  set(_sentencepiece_lib_names "")
++  set(_sentencepiece_lib_paths "")
++  kvp_parse_map("${SENTENCEPIECE_TARGET_MAP}" _sentencepiece_lib_names _sentencepiece_lib_paths)
++  string(REPLACE " " ";" _sentencepiece_lib_paths_list "${_sentencepiece_lib_paths}")
++  list(REMOVE_DUPLICATES _sentencepiece_lib_paths_list)
++
+   ExternalProject_Add(
+     sentencepiece_external
+     DEPENDS
+       absl_external
+       protobuf_external
++
++    BUILD_BYPRODUCTS
++      ${_sentencepiece_lib_paths_list}
++
+     GIT_REPOSITORY https://github.com/google/sentencepiece.git
+     GIT_TAG        f2219b53e24ff5deee4cacdc2d0ca3074e529a07
+     PREFIX         ${SENTENCE_EXT_PREFIX}
+diff --git a/cmake/packages/sentencepiece/sentencepiece_patcher.cmake b/cmake/packages/sentencepiece/sentencepiece_patcher.cmake
+index e23d2c39..8461210a 100644
+--- a/cmake/packages/sentencepiece/sentencepiece_patcher.cmake
++++ b/cmake/packages/sentencepiece/sentencepiece_patcher.cmake
+@@ -103,6 +103,7 @@ string(REPLACE
+ 
+ string(REPLACE "if (SPM_USE_BUILTIN_PROTOBUF)" "if (FALSE) # Forced by LiteRTLM" SRC_CONTENT "${SRC_CONTENT}")
+ string(REPLACE "if (SPM_USE_EXTERNAL_ABSL)" "if (TRUE) # Forced by LiteRTLM" SRC_CONTENT "${SRC_CONTENT}")
++string(REPLACE "find_package(Protobuf REQUIRED)" "find_package(Protobuf REQUIRED)\nset(Protobuf_PROTOC_EXECUTABLE \"${PROTO_PROTOC_EXECUTABLE}\" CACHE FILEPATH \"Forced by LiteRT-LM\" FORCE)\nset(PROTOBUF_PROTOC_EXECUTABLE \"${PROTO_PROTOC_EXECUTABLE}\")\nset(PROTOC_EXECUTABLE \"${PROTO_PROTOC_EXECUTABLE}\")" SRC_CONTENT "${SRC_CONTENT}")
+ 
+ string(REPLACE "\${ABSL_STRINGS_SRCS}" "" SRC_CONTENT "${SRC_CONTENT}")
+ string(REPLACE "\${ABSL_FLAGS_SRCS}" "" SRC_CONTENT "${SRC_CONTENT}")
+@@ -110,3 +111,11 @@ string(REPLACE "\${ABSL_FLAGS_SRCS}" "" SRC_CONTENT "${SRC_CONTENT}")
+ set(SRC_CONTENT ${SRC_CONTENT})
+ set(SRC_SHIM_INCLUDE "include(${SENTENCE_SRC_SHIM_PATH})")
+ file(WRITE "${SENTENCE_SRC_DIR}/src/CMakeLists.txt" ${SRC_SHIM_INCLUDE}${SRC_CONTENT})
++
++set(SENTENCE_BUILD_NINJA "${SENTENCE_SRC_DIR}-build/build.ninja")
++if(EXISTS "${SENTENCE_BUILD_NINJA}")
++    message(STATUS "[LiteRTLM] Rewriting SentencePiece protoc path in generated build.ninja...")
++    file(READ "${SENTENCE_BUILD_NINJA}" NINJA_CONTENT)
++    string(REPLACE "${PROTO_INSTALL_PREFIX}/bin/protoc" "${PROTO_PROTOC_EXECUTABLE}" NINJA_CONTENT "${NINJA_CONTENT}")
++    file(WRITE "${SENTENCE_BUILD_NINJA}" "${NINJA_CONTENT}")
++endif()
+diff --git a/cmake/packages/tflite/tflite.cmake b/cmake/packages/tflite/tflite.cmake
+index 789c9cbf..c1ca14e7 100644
+--- a/cmake/packages/tflite/tflite.cmake
++++ b/cmake/packages/tflite/tflite.cmake
+@@ -35,6 +35,14 @@ setup_external_install_structure("${TFLITE_INSTALL_PREFIX}")
+ if(NOT EXISTS "${TFLITE_STATIC_LIB}")
+     message(STATUS "TFLite not found. Configuring external build...")
+ 
++    include("${LITERTLM_MODULES_DIR}/utils.cmake")
++    include("${TFLITE_PACKAGE_DIR}/tflite_target_map.cmake")
++    set(_tflite_lib_names "")
++    set(_tflite_lib_paths "")
++    kvp_parse_map("${TFLITE_TARGET_MAP}" _tflite_lib_names _tflite_lib_paths)
++    string(REPLACE " " ";" _tflite_lib_paths_list "${_tflite_lib_paths}")
++    list(REMOVE_DUPLICATES _tflite_lib_paths_list)
++
+     ExternalProject_Add(
+         tflite_external
+         DEPENDS
+@@ -44,6 +52,10 @@ if(NOT EXISTS "${TFLITE_STATIC_LIB}")
+             opencl_headers_external
+             protobuf_external
+             tokenizers-cpp_external
++
++        BUILD_BYPRODUCTS
++            ${_tflite_lib_paths_list}
++
+         GIT_REPOSITORY  https://github.com/tensorflow/tensorflow.git
+         GIT_TAG         862baf45439c742ac3a9d43e88088943bd3a582d # Updated on 2026-03-18
+         PREFIX          "${TFLITE_EXT_PREFIX}"
+@@ -119,6 +131,7 @@ if(NOT EXISTS "${TFLITE_STATIC_LIB}")
+ 
+             -DTFLITE_ENABLE_INSTALL=OFF
+             -DTFLITE_ENABLE_XNNPACK=ON
++            -DXNNPACK_ENABLE_KLEIDIAI:BOOL=OFF
+             -DTFLITE_ENABLE_RESOURCE_VARIABLE=OFF
+             -DXNNPACK_SET_VERBOSITY=OFF
+             -DTFLITE_ENABLE_GPU=OFF
+diff --git a/cmake/packages/tflite/tflite_aggregate.cmake b/cmake/packages/tflite/tflite_aggregate.cmake
+index a5fcff1e..50bccc09 100644
+--- a/cmake/packages/tflite/tflite_aggregate.cmake
++++ b/cmake/packages/tflite/tflite_aggregate.cmake
+@@ -39,6 +39,7 @@ macro(generate_tflite_aggregate)
+             INTERFACE_INCLUDE_DIRECTORIES
+                 "${TFLITE_INCLUDE_DIR}"
+         )
++        add_dependencies(LiteRTLM::tflite::tflite tflite_external)
+ 
+         add_library(LiteRTLM::tflite::shim INTERFACE IMPORTED GLOBAL)
+         set_target_properties(LiteRTLM::tflite::shim PROPERTIES
+diff --git a/cmake/packages/tflite/tflite_patcher.cmake b/cmake/packages/tflite/tflite_patcher.cmake
+index b98c5f94..dedd3846 100644
+--- a/cmake/packages/tflite/tflite_patcher.cmake
++++ b/cmake/packages/tflite/tflite_patcher.cmake
+@@ -20,7 +20,7 @@ set(ROOT_LIST "${TFLITE_SRC_DIR}/CMakeLists.txt")
+ file(READ "${ROOT_LIST}" CONTENT)
+ 
+ string(REPLACE "project(tensorflow-lite C CXX)"
+-    "project(tensorflow-lite C CXX)\ninclude(${LITERTLM_PACKAGES_DIR}/tflite/tflite_shims.cmake)"
++    "project(tensorflow-lite C CXX)\nset(XNNPACK_ENABLE_KLEIDIAI OFF CACHE BOOL \"Forced by LiteRT-LM\" FORCE)\nset(XNNPACK_ENABLE_KLEIDIAI OFF)\ninclude(${LITERTLM_PACKAGES_DIR}/tflite/tflite_shims.cmake)"
+     CONTENT "${CONTENT}")
+ file(WRITE "${ROOT_LIST}" "${CONTENT}")
+ 
+@@ -41,6 +41,12 @@ if(EXISTS "${TFLITE_CMAKELISTS}")
+     file(READ "${TFLITE_CMAKELISTS}" CONTENT)
+     string(REGEX REPLACE "find_program\\(FLATC_BIN flatc HINTS \\\${FLATC_PATHS}\\)"
+            "set(FLATC_BIN \"${FLATC_EXECUTABLE}\" CACHE FILEPATH \"Forced by LiteRT-LM\")" CONTENT "${CONTENT}")
++    string(REPLACE "add_subdirectory(${TFLITE_SOURCE_DIR}/tools/benchmark)" "" CONTENT "${CONTENT}")
++    string(REPLACE "add_subdirectory(${TFLITE_SOURCE_DIR}/examples/label_image)" "" CONTENT "${CONTENT}")
++    string(REPLACE "  ${CMAKE_CURRENT_BINARY_DIR}/tensorflow/lite/profiling/proto/profiling_info.pb.cc\n" "" CONTENT "${CONTENT}")
++    string(REPLACE "  ${CMAKE_CURRENT_BINARY_DIR}/tensorflow/lite/profiling/proto/model_runtime_info.pb.cc\n" "" CONTENT "${CONTENT}")
++    string(REPLACE "  ${CMAKE_CURRENT_BINARY_DIR}/tensorflow/lite/profiling/proto/profiling_info.pb.h\n" "" CONTENT "${CONTENT}")
++    string(REPLACE "  ${CMAKE_CURRENT_BINARY_DIR}/tensorflow/lite/profiling/proto/model_runtime_info.pb.h\n" "" CONTENT "${CONTENT}")
+     file(WRITE "${TFLITE_CMAKELISTS}" "${CONTENT}")
+ endif()
+ 
+@@ -85,11 +91,18 @@ foreach(C_FILE ${ALL_CMAKELISTS})
+ endforeach()
+ 
+ # --- XNNPACK ---
+-set(XNNPACK_MOD_FILE "${TFLITE_SRC_DIR}/tools/cmake/modules/xnnpack/CMakeLists.txt")
++set(XNNPACK_ENTRY_FILE "${TFLITE_SRC_DIR}/tools/cmake/modules/xnnpack.cmake")
++if(EXISTS "${XNNPACK_ENTRY_FILE}")
++    message(STATUS "[LiteRTLM] Forcing XNNPACK KleidiAI OFF in TensorFlow XNNPACK module...")
++    file(READ "${XNNPACK_ENTRY_FILE}" CONTENT)
++    string(REPLACE "set(XNNPACK_BUILD_BENCHMARKS OFF CACHE BOOL \"Disable XNNPACK benchmarks.\")" "set(XNNPACK_BUILD_BENCHMARKS OFF CACHE BOOL \"Disable XNNPACK benchmarks.\")\nset(XNNPACK_ENABLE_KLEIDIAI OFF CACHE BOOL \"Forced by LiteRT-LM\" FORCE)" CONTENT "${CONTENT}")
++    file(WRITE "${XNNPACK_ENTRY_FILE}" "${CONTENT}")
++endif()
+ 
+-if(EXISTS "${XNNPACK_MOD_FILE}")
+-    message(STATUS "[LiteRTLM] Injecting XNNPACK path neutralization shim...")
+-    file(APPEND "${XNNPACK_MOD_FILE}" 
++set(XNNPACK_MODULE_FILE "${TFLITE_SRC_DIR}/tools/cmake/modules/xnnpack/CMakeLists.txt")
++if(EXISTS "${XNNPACK_MODULE_FILE}")
++    message(STATUS "[LiteRTLM] Injecting XNNPACK module shim...")
++    file(APPEND "${XNNPACK_MODULE_FILE}"
+         "\n# [LiteRTLM] Automated Fix\ninclude(\"${TFLITE_PACKAGE_DIR}/shims/xnnpack_shim.cmake\")\n")
+ endif()
+ 
+diff --git a/cmake/packages/tflite/tflite_shims.cmake b/cmake/packages/tflite/tflite_shims.cmake
+index 40af0355..69b92e02 100644
+--- a/cmake/packages/tflite/tflite_shims.cmake
++++ b/cmake/packages/tflite/tflite_shims.cmake
+@@ -99,17 +99,13 @@ else()
+     endif()
+ endif()
+ 
+-set(LITERTLM_PROTO_FILES
+-    "${TFLITE_SRC_DIR}/profiling/proto/profiling_info.proto"
+-    "${TFLITE_SRC_DIR}/profiling/proto/model_runtime_info.proto"
+-)
+-
+ add_library(tflite_profiling STATIC ${PROFILING_SRCS})
+-generate_protobuf(tflite_profiling ${TENSORFLOW_SOURCE_DIR})
+ 
+ target_link_libraries(tflite_profiling PRIVATE
+     LiteRTLM::absl::absl
+     LiteRTLM::protobuf::libprotobuf
++    profiling_info_proto
++    model_runtime_info_proto
+ )
+ 
+ target_include_directories(tflite_profiling PUBLIC
+diff --git a/cmake/packages/tflite/tflite_target_map.cmake b/cmake/packages/tflite/tflite_target_map.cmake
+index 1d9f0c5c..e9648e14 100644
+--- a/cmake/packages/tflite/tflite_target_map.cmake
++++ b/cmake/packages/tflite/tflite_target_map.cmake
+@@ -84,10 +84,6 @@ set(TFLITE_TARGET_MAP
+     "tflite_profiling=${TFLITE_LIB_DIR}/libtflite_profiling.a"
+ )
+ 
+-if(LITERTLM_TOOLCHAIN_ARGS)
+-    message(STATUS "[LiteRTLM] Cross-compilation detected: Appending ARM64 targets.")
+-    list(APPEND TFLITE_TARGET_MAP "kleidiai=${TFLITE_LIB_DIR}/libkleidiai.a")
+-endif()
+ 
+ 
+ # Exhaustive targets for Shim Redirection
+diff --git a/cmake/packages/tokenizers/tokenizers.cmake b/cmake/packages/tokenizers/tokenizers.cmake
+index 308fd4d2..3922179d 100644
+--- a/cmake/packages/tokenizers/tokenizers.cmake
++++ b/cmake/packages/tokenizers/tokenizers.cmake
+@@ -42,6 +42,11 @@ if(NOT EXISTS "${TOKENIZER_LIB_CHECK}")
+         55d53aa38dc8df7d9c8bd9ed50907e82ae83ce66
+     PREFIX
+         ${TOKENIZER_EXT_PREFIX}
++
++    BUILD_BYPRODUCTS
++        ${TOKENIZER_BUILD_DIR}/libtokenizers_c.a
++        ${TOKENIZER_BUILD_DIR}/libtokenizers_cpp.a
++
+     CONFIGURE_COMMAND ${CMAKE_COMMAND} -E env
+       "LDFLAGS=-L${ABSL_INSTALL_PREFIX}/lib -L${PROTO_INSTALL_PREFIX}/lib"
+       "CXXFLAGS=-I${ABSL_INSTALL_PREFIX}/include -I${PROTO_INSTALL_PREFIX}/include"
+diff --git a/cmake/patches/minja_patch.cmake b/cmake/patches/minja_patch.cmake
+index ab14b875..d50e5f52 100644
+--- a/cmake/patches/minja_patch.cmake
++++ b/cmake/patches/minja_patch.cmake
+@@ -29,4 +29,11 @@ string(REPLACE
+     "${FILE_CONTENT}"
+ )
+ 
++string(REPLACE
++    "cmake_policy(SET CMP0135 NEW)"
++    "if (POLICY CMP0135)\n  cmake_policy(SET CMP0135 NEW)\nendif()"
++    FILE_CONTENT
++    "${FILE_CONTENT}"
++)
++
+ file(WRITE ${TARGET_FILE} "${FILE_CONTENT}")
+\ No newline at end of file
+diff --git a/runtime/components/tool_use/antlr/CMakeLists.txt b/runtime/components/tool_use/antlr/CMakeLists.txt
+index 783c4c40..d4f497e4 100644
+--- a/runtime/components/tool_use/antlr/CMakeLists.txt
++++ b/runtime/components/tool_use/antlr/CMakeLists.txt
+@@ -16,29 +16,85 @@
+ 
+ set(PKG_ROOT ${CMAKE_CURRENT_SOURCE_DIR})
+ 
+-# TODO(totero): Refactor anltr generation step into generators.cmake file.
+-# --- ANTLR GENERATION ---
+-set(ANTLR_GENERATED_DIR ${CMAKE_CURRENT_BINARY_DIR}/antlr_generated)
+-file(MAKE_DIRECTORY ${ANTLR_GENERATED_DIR})
+-
+-add_custom_command(
+-    OUTPUT
+-        ${ANTLR_GENERATED_DIR}/AntlrJsonLexer.h
+-        ${ANTLR_GENERATED_DIR}/AntlrJsonParser.h
+-        ${ANTLR_GENERATED_DIR}/AntlrJsonLexer.cpp
+-        ${ANTLR_GENERATED_DIR}/AntlrJsonParser.cpp
+-        ${ANTLR_GENERATED_DIR}/AntlrJsonParserBaseListener.h
+-        ${ANTLR_GENERATED_DIR}/AntlrJsonParserListener.h
+-    COMMAND java -jar ${ANTLR_JAR_PATH}
+-            -Dlanguage=Cpp
+-            -listener -visitor
+-            -o ${ANTLR_GENERATED_DIR}
+-            -package antlr_json_tool_call_parser
+-            ${PKG_ROOT}/AntlrJsonLexer.g4
+-            ${PKG_ROOT}/AntlrJsonParser.g4
+-    DEPENDS ${PKG_ROOT}/AntlrJsonLexer.g4 ${PKG_ROOT}/AntlrJsonParser.g4
+-    COMMENT "Generating JSON Parser C++ code..."
+-)
++# --- ANTLR GENERATION OR PREGENERATED FALLBACK ---
++option(LITERTLM_USE_PREGENERATED_ANTLR "Use pregenerated ANTLR C++ files to avoid Java dependency" OFF)
++
++if(NOT LITERTLM_USE_PREGENERATED_ANTLR)
++    find_program(JAVA_EXE java)
++    if(NOT JAVA_EXE)
++        message(STATUS "[LiteRTLM] Java not found on host. Falling back to pregenerated ANTLR files.")
++        set(LITERTLM_USE_PREGENERATED_ANTLR ON CACHE BOOL "" FORCE)
++    endif()
++endif()
++
++if(LITERTLM_USE_PREGENERATED_ANTLR)
++    message(STATUS "[LiteRTLM] Using pre-generated ANTLR C++ source files (No Java/JRE required).")
++    set(ANTLR_GENERATED_DIR ${PKG_ROOT}/pregenerated)
++else()
++    message(STATUS "[LiteRTLM] Java found. Generating ANTLR C++ source files dynamically at build-time.")
++    set(ANTLR_GENERATED_DIR ${CMAKE_CURRENT_BINARY_DIR}/antlr_generated)
++    file(MAKE_DIRECTORY ${ANTLR_GENERATED_DIR})
++
++    # JSON Parser Command
++    add_custom_command(
++        OUTPUT
++            ${ANTLR_GENERATED_DIR}/AntlrJsonLexer.h
++            ${ANTLR_GENERATED_DIR}/AntlrJsonParser.h
++            ${ANTLR_GENERATED_DIR}/AntlrJsonLexer.cpp
++            ${ANTLR_GENERATED_DIR}/AntlrJsonParser.cpp
++            ${ANTLR_GENERATED_DIR}/AntlrJsonParserBaseListener.h
++            ${ANTLR_GENERATED_DIR}/AntlrJsonParserListener.h
++        COMMAND java -jar ${ANTLR_JAR_PATH}
++                -Dlanguage=Cpp
++                -listener -visitor
++                -o ${ANTLR_GENERATED_DIR}
++                -package antlr_json_tool_call_parser
++                ${PKG_ROOT}/AntlrJsonLexer.g4
++                ${PKG_ROOT}/AntlrJsonParser.g4
++        DEPENDS ${PKG_ROOT}/AntlrJsonLexer.g4 ${PKG_ROOT}/AntlrJsonParser.g4
++        COMMENT "Generating JSON Parser C++ code..."
++    )
++
++    # Python Parser Command
++    add_custom_command(
++        OUTPUT
++            ${ANTLR_GENERATED_DIR}/AntlrPythonLexer.h
++            ${ANTLR_GENERATED_DIR}/AntlrPythonParser.h
++            ${ANTLR_GENERATED_DIR}/AntlrPythonLexer.cpp
++            ${ANTLR_GENERATED_DIR}/AntlrPythonParser.cpp
++            ${ANTLR_GENERATED_DIR}/AntlrPythonParserBaseListener.h
++            ${ANTLR_GENERATED_DIR}/AntlrPythonParserListener.h
++        COMMAND java -jar ${ANTLR_JAR_PATH}
++                -Dlanguage=Cpp
++                -listener -visitor
++                -o ${ANTLR_GENERATED_DIR}
++                -package antlr_python_tool_call_parser
++                ${PKG_ROOT}/AntlrPythonLexer.g4
++                ${PKG_ROOT}/AntlrPythonParser.g4
++        DEPENDS ${PKG_ROOT}/AntlrPythonLexer.g4 ${PKG_ROOT}/AntlrPythonParser.g4
++        COMMENT "Generating Python Parser C++ code..."
++    )
++
++    # FC Parser Command
++    add_custom_command(
++        OUTPUT
++            ${ANTLR_GENERATED_DIR}/AntlrFcLexer.h
++            ${ANTLR_GENERATED_DIR}/AntlrFcParser.h
++            ${ANTLR_GENERATED_DIR}/AntlrFcLexer.cpp
++            ${ANTLR_GENERATED_DIR}/AntlrFcParser.cpp
++            ${ANTLR_GENERATED_DIR}/AntlrFcParserBaseListener.h
++            ${ANTLR_GENERATED_DIR}/AntlrFcParserListener.h
++        COMMAND java -jar ${ANTLR_JAR_PATH}
++                -Dlanguage=Cpp
++                -listener -visitor
++                -o ${ANTLR_GENERATED_DIR}
++                -package antlr_python_tool_call_parser
++                ${PKG_ROOT}/AntlrFcLexer.g4
++                ${PKG_ROOT}/AntlrFcParser.g4
++        DEPENDS ${PKG_ROOT}/AntlrFcLexer.g4 ${PKG_ROOT}/AntlrFcParser.g4
++        COMMENT "Generating Fc Parser C++ code..."
++    )
++endif()
+ 
+ add_litertlm_library(antlr_json_tool_call_parser STATIC
+     ${ANTLR_GENERATED_DIR}/AntlrJsonLexer.cpp
+@@ -57,25 +113,6 @@ target_link_libraries(antlr_json_tool_call_parser
+         antlr4_static
+ )
+ 
+-add_custom_command(
+-    OUTPUT
+-        ${ANTLR_GENERATED_DIR}/AntlrPythonLexer.h
+-        ${ANTLR_GENERATED_DIR}/AntlrPythonParser.h
+-        ${ANTLR_GENERATED_DIR}/AntlrPythonLexer.cpp
+-        ${ANTLR_GENERATED_DIR}/AntlrPythonParser.cpp
+-        ${ANTLR_GENERATED_DIR}/AntlrPythonParserBaseListener.h
+-        ${ANTLR_GENERATED_DIR}/AntlrPythonParserListener.h
+-    COMMAND java -jar ${ANTLR_JAR_PATH}
+-            -Dlanguage=Cpp
+-            -listener -visitor
+-            -o ${ANTLR_GENERATED_DIR}
+-            -package antlr_python_tool_call_parser
+-            ${PKG_ROOT}/AntlrPythonLexer.g4
+-            ${PKG_ROOT}/AntlrPythonParser.g4
+-    DEPENDS ${PKG_ROOT}/AntlrPythonLexer.g4 ${PKG_ROOT}/AntlrPythonParser.g4
+-    COMMENT "Generating Python Parser C++ code..."
+-)
+-
+ add_litertlm_library(antlr_python_tool_call_parser STATIC
+     ${ANTLR_GENERATED_DIR}/AntlrPythonLexer.cpp
+     ${ANTLR_GENERATED_DIR}/AntlrPythonParser.cpp
+@@ -93,25 +130,6 @@ target_link_libraries(antlr_python_tool_call_parser
+         antlr4_static
+ )
+ 
+-add_custom_command(
+-    OUTPUT
+-        ${ANTLR_GENERATED_DIR}/AntlrFcLexer.h
+-        ${ANTLR_GENERATED_DIR}/AntlrFcParser.h
+-        ${ANTLR_GENERATED_DIR}/AntlrFcLexer.cpp
+-        ${ANTLR_GENERATED_DIR}/AntlrFcParser.cpp
+-        ${ANTLR_GENERATED_DIR}/AntlrFcParserBaseListener.h
+-        ${ANTLR_GENERATED_DIR}/AntlrFcParserListener.h
+-    COMMAND java -jar ${ANTLR_JAR_PATH}
+-            -Dlanguage=Cpp
+-            -listener -visitor
+-            -o ${ANTLR_GENERATED_DIR}
+-            -package antlr_python_tool_call_parser
+-            ${PKG_ROOT}/AntlrFcLexer.g4
+-            ${PKG_ROOT}/AntlrFcParser.g4
+-    DEPENDS ${PKG_ROOT}/AntlrFcLexer.g4 ${PKG_ROOT}/AntlrFcParser.g4
+-    COMMENT "Generating Fc Parser C++ code..."
+-)
+-
+ add_litertlm_library(antlr_fc_tool_call_parser STATIC
+     ${ANTLR_GENERATED_DIR}/AntlrFcLexer.cpp
+     ${ANTLR_GENERATED_DIR}/AntlrFcParser.cpp
